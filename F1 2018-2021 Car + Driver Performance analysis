@@ -1,0 +1,594 @@
+import fastf1
+import fastf1.plotting
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
+
+os.makedirs('f1_cache', exist_ok=True)
+os.makedirs('figures', exist_ok=True)
+cache_database = 'f1_cache/fastf1_http_cache.sqlite'
+if os.path.exists(cache_database):
+    os.chmod(cache_database, 0o600)
+fastf1.Cache.enable_cache('f1_cache')
+fastf1.plotting.setup_mpl(misc_mpl_mods=False)
+
+SHRINKAGE_K = 5
+
+# Approximate per-lap time cost of carrying additional fuel, used to
+# normalize race laps so early (heavy-fuel) and late (light-fuel) laps are
+# comparable. Real per-car fuel load isn't public data, so this is a
+# simplification — but it removes a real, systematic source of within-race
+# pace drift that a flat median would otherwise ignore.
+FUEL_CORRECTION_SEC_PER_LAP = 0.05
+
+# NOTE: unverified guesses for the wide-body era — confirm exact strings
+# fastf1 returns before trusting this dict.
+TEAM_NAME_ALIASES = {
+    'Force India': 'Force India/Racing Point/Aston Martin',
+    'Racing Point': 'Force India/Racing Point/Aston Martin',
+    'Aston Martin': 'Force India/Racing Point/Aston Martin',
+    'Toro Rosso': 'Toro Rosso/AlphaTauri',
+    'AlphaTauri': 'Toro Rosso/AlphaTauri',
+    'Sauber': 'Sauber/Alfa Romeo',
+    'Alfa Romeo Racing': 'Sauber/Alfa Romeo',
+    'Alfa Romeo': 'Sauber/Alfa Romeo',
+}
+
+
+def normalize_team_name(team_name):
+    return TEAM_NAME_ALIASES.get(team_name, team_name)
+
+
+TEAM_COLORS = {
+    'Mercedes': '#00D2BE',
+    'Ferrari': '#DC0000',
+    'Red Bull Racing': '#1E41FF',
+    'McLaren': '#FF8700',
+    'Renault': '#FFF500',
+    'Alpine': '#0090FF',
+    'Force India/Racing Point/Aston Martin': '#F596C8',
+    'Toro Rosso/AlphaTauri': '#469BFF',
+    'Sauber/Alfa Romeo': '#9B0000',
+    'Haas F1 Team': '#F0D787',
+    'Williams': '#00A0DE',
+}
+DEFAULT_TEAM_COLOR = '#888888'
+
+
+def get_team_color(team_name):
+    return TEAM_COLORS.get(team_name, DEFAULT_TEAM_COLOR)
+
+
+def format_distinct_percentages(values):
+    """Use enough decimals to distinguish different values when displayed."""
+    values = list(values)
+    for decimals in range(2, 9):
+        formatted = [f'{value:.{decimals}f}%' for value in values]
+        formatted_groups = {}
+        for value, label in zip(values, formatted):
+            formatted_groups.setdefault(label, set()).add(float(value))
+        if all(len(group) == 1 for group in formatted_groups.values()):
+            return formatted
+    return [f'{value:.8f}%' for value in values]
+
+
+def format_distinct_percentages_with_n(values, counts):
+    """Same as format_distinct_percentages but appends (n=X) session counts."""
+    base_labels = format_distinct_percentages(values)
+    return [f'{label} (n={count})' for label, count in zip(base_labels, counts)]
+
+
+def shrink_to_field_mean(per_round_df, group_col, value_col, k=SHRINKAGE_K):
+    """
+    Collapse a long per-round dataframe (one row per driver per round) into a
+    per-driver shrinkage estimate: raw_mean pulled toward the field mean,
+    weighted by session count n / (n + k). Returns a dataframe with
+    [group_col, 'n', 'RawMean', 'Shrunk'].
+    """
+    agg = (
+        per_round_df.groupby(group_col)[value_col]
+        .agg(RawMean='mean', n='count')
+        .reset_index()
+    )
+    field_mean = agg['RawMean'].mean()
+    weight = agg['n'] / (agg['n'] + k)
+    agg['Shrunk'] = weight * agg['RawMean'] + (1 - weight) * field_mean
+    return agg
+
+
+def plot_driver_trends(ax, trends):
+    colors = plt.get_cmap('tab20').colors
+    for index, driver in enumerate(trends.columns):
+        series = trends[driver].dropna()
+        if series.empty:
+            continue
+        line, = ax.plot(
+            series.index,
+            series,
+            marker='o',
+            color=colors[index % len(colors)],
+            label=driver
+        )
+        ax.text(
+            series.index[-1] + 0.04,
+            series.iloc[-1],
+            driver,
+            color=line.get_color(),
+            va='center',
+            fontweight='bold'
+        )
+    ax.set_xlim(min(YEARS), max(YEARS) + 0.35)
+
+
+def plot_team_round_trajectory(ax, trajectory_pivot):
+    """
+    Plot each team's per-round pace percentage across a single season, to
+    show car development trajectory. This holds the team's driver lineup
+    roughly constant across rounds, so it's a within-team comparison over
+    time rather than a cross-team, cross-driver comparison.
+    """
+    for team in trajectory_pivot.columns:
+        series = trajectory_pivot[team].dropna()
+        if series.empty:
+            continue
+        ax.plot(
+            series.index,
+            series,
+            marker='o',
+            color=get_team_color(team),
+            label=team
+        )
+
+
+YEARS = range(2018, 2022)
+year_range_label = f'{min(YEARS)}-{max(YEARS)}'
+
+bar_height = 0.35
+yearly_car_summaries = []
+yearly_same_car_driver_summaries = []
+
+for YEAR in YEARS:
+    schedule = fastf1.get_event_schedule(YEAR)
+    races = schedule[schedule['EventFormat'] != 'testing']
+
+    qualifying_records = []
+    race_records = []
+    same_car_qualifying_records = []
+    same_car_race_records = []
+
+    for _, event in races.iterrows():
+        round_num = event['RoundNumber']
+
+        try:
+            q_session = fastf1.get_session(YEAR, round_num, 'Q')
+            q_session.load(telemetry=False, weather=False)
+            q_laps = q_session.laps.pick_accurate().copy()
+            q_laps['Team'] = q_laps['Team'].apply(normalize_team_name)
+
+            sector_bests = (
+                q_laps.groupby(['Team', 'Driver'])
+                [['Sector1Time', 'Sector2Time', 'Sector3Time']].min()
+            )
+            theoretical_lap = sector_bests.sum(axis=1)
+            driver_fastest = (
+                theoretical_lap.dt.total_seconds().reset_index(name='LapTimeSec')
+            )
+
+            q_team_fastest = (
+                driver_fastest.groupby('Team')['LapTimeSec'].mean()
+                .reset_index().rename(columns={'LapTimeSec': 'LapTime'})
+            )
+            q_benchmark = q_team_fastest['LapTime'].min()
+
+            driver_fastest['SameCar_Quali_Time'] = (
+                driver_fastest['LapTimeSec']
+                * q_benchmark
+                / q_team_fastest.set_index('Team')['LapTime']
+                .reindex(driver_fastest['Team']).to_numpy()
+            )
+            same_car_qualifying_records.append(
+                driver_fastest.assign(
+                    SameCar_Quali_Pct=(
+                        driver_fastest['SameCar_Quali_Time'].min()
+                        / driver_fastest['SameCar_Quali_Time'] * 100
+                    )
+                )[['Driver', 'SameCar_Quali_Pct']]
+            )
+            q_team_fastest['Quali_Pace_Pct'] = (
+                q_benchmark / q_team_fastest['LapTime'] * 100
+            )
+            q_team_fastest['Round'] = round_num
+            qualifying_records.append(q_team_fastest)
+        except Exception as error:
+            print(f'Skipping {YEAR} Q Round {round_num}: {error}')
+
+        try:
+            r_session = fastf1.get_session(YEAR, round_num, 'R')
+            r_session.load(telemetry=False, weather=False)
+            r_laps = r_session.laps.pick_quicklaps().pick_accurate().copy()
+            r_laps['Team'] = r_laps['Team'].apply(normalize_team_name)
+            r_laps['LapTimeSec'] = r_laps['LapTime'].dt.total_seconds()
+
+            total_laps_this_race = r_laps['LapNumber'].max()
+            laps_remaining = total_laps_this_race - r_laps['LapNumber']
+            r_laps['LapTimeSec'] = (
+                r_laps['LapTimeSec']
+                - laps_remaining * FUEL_CORRECTION_SEC_PER_LAP
+            )
+
+            driver_medians = (
+                r_laps.groupby(['Team', 'Driver'])['LapTimeSec']
+                .median().reset_index()
+            )
+            r_team_medians = (
+                driver_medians.groupby('Team')['LapTimeSec'].mean().reset_index()
+            )
+            r_benchmark = r_team_medians['LapTimeSec'].min()
+
+            driver_medians['SameCar_Race_Time'] = (
+                driver_medians['LapTimeSec']
+                * r_benchmark
+                / r_team_medians.set_index('Team')['LapTimeSec']
+                .reindex(driver_medians['Team']).to_numpy()
+            )
+            same_car_race_records.append(
+                driver_medians.assign(
+                    SameCar_Race_Pct=(
+                        driver_medians['SameCar_Race_Time'].min()
+                        / driver_medians['SameCar_Race_Time'] * 100
+                    )
+                )[['Driver', 'SameCar_Race_Pct']]
+            )
+            r_team_medians['Race_Pace_Pct'] = (
+                r_benchmark / r_team_medians['LapTimeSec'] * 100
+            )
+            r_team_medians['Round'] = round_num
+            race_records.append(r_team_medians)
+        except Exception as error:
+            print(f'Skipping {YEAR} R Round {round_num}: {error}')
+
+    if not qualifying_records or not race_records:
+        print(f'No complete car-performance data available for {YEAR}.')
+        continue
+
+    df_q = (
+        pd.concat(qualifying_records, ignore_index=True)
+        .groupby('Team')['Quali_Pace_Pct'].mean().reset_index()
+    )
+    df_r = (
+        pd.concat(race_records, ignore_index=True)
+        .groupby('Team')['Race_Pace_Pct'].mean().reset_index()
+    )
+    df_q['Quali_Pace_Pct'] = df_q['Quali_Pace_Pct'] / df_q['Quali_Pace_Pct'].max() * 100
+    df_r['Race_Pace_Pct'] = df_r['Race_Pace_Pct'] / df_r['Race_Pace_Pct'].max() * 100
+    summary = pd.merge(df_q, df_r, on='Team')
+    summary['Overall_Car_Pct'] = summary[
+        ['Quali_Pace_Pct', 'Race_Pace_Pct']
+    ].mean(axis=1)
+    summary = summary.sort_values(
+        'Overall_Car_Pct', ascending=False
+    ).reset_index(drop=True)
+    summary['Year'] = YEAR
+    yearly_car_summaries.append(summary.copy())
+
+    # ------------------- CAR PERFORMANCE FIGURE -------------------
+    fig_car, (car_ax, car_leaderboard_ax) = plt.subplots(
+        1, 2, figsize=(18, 6), gridspec_kw={'width_ratios': [3.8, 2.4]}
+    )
+    car_positions = range(len(summary))
+    car_quali_bars = car_ax.barh(
+        [position - bar_height / 2 for position in car_positions],
+        summary['Quali_Pace_Pct'], height=bar_height,
+        label='Qualifying car pace', color='skyblue'
+    )
+    car_race_bars = car_ax.barh(
+        [position + bar_height / 2 for position in car_positions],
+        summary['Race_Pace_Pct'], height=bar_height,
+        label='Race car pace', color='coral'
+    )
+    car_quali_labels = dict(zip(
+        summary['Team'], format_distinct_percentages(summary['Quali_Pace_Pct'])
+    ))
+    car_race_labels = dict(zip(
+        summary['Team'], format_distinct_percentages(summary['Race_Pace_Pct'])
+    ))
+    car_ax.set_yticks(car_positions)
+    car_ax.set_yticklabels(summary['Team'])
+    car_ax.invert_yaxis()
+    car_ax.set_xlabel(
+        'Season-average pace (% of category leader; 100% = fastest car)'
+    )
+    car_ax.set_title(
+        f'{YEAR} Car Performance\n'
+        '100% = fastest season-average car in that category; '
+        'teams ranked by average of quali and race pace'
+    )
+    lowest_car_pct = summary[['Quali_Pace_Pct', 'Race_Pace_Pct']].min().min()
+    car_lower_limit = 97 if lowest_car_pct >= 97 else max(0, lowest_car_pct - 1)
+    car_ax.set_xlim(car_lower_limit, 101)
+    for position, team in zip(car_positions, summary['Team']):
+        car_ax.text(100.04, position - bar_height / 2, car_quali_labels[team],
+                    va='center', ha='left', color='steelblue', clip_on=False)
+        car_ax.text(100.27, position + bar_height / 2, car_race_labels[team],
+                    va='center', ha='left', color='coral', clip_on=False)
+    car_ax.legend(loc='lower left', bbox_to_anchor=(0.0, 1.02), frameon=True)
+
+    car_leaderboard_ax.axis('off')
+    car_leaderboard_ax.set_title(
+        'CAR PACE LEADERBOARD\n'
+        '100% = category leader', fontweight='bold', pad=16
+    )
+    car_quali_ranking = summary.sort_values('Quali_Pace_Pct', ascending=False)
+    car_race_ranking = summary.sort_values('Race_Pace_Pct', ascending=False)
+    car_leaderboard_ax.text(0.02, 0.93, 'QUALIFYING', color='steelblue', fontweight='bold')
+    car_leaderboard_ax.text(0.54, 0.93, 'RACE', color='coral', fontweight='bold')
+    car_row_spacing = 0.78 / max(len(summary), 1)
+    for rank, (_, team) in enumerate(car_quali_ranking.iterrows()):
+        car_leaderboard_ax.text(
+            0.02, 0.88 - rank * car_row_spacing,
+            f'{rank + 1:>2}. {team["Team"]} {car_quali_labels[team["Team"]]}',
+            color='steelblue', va='center'
+        )
+    for rank, (_, team) in enumerate(car_race_ranking.iterrows()):
+        car_leaderboard_ax.text(
+            0.54, 0.88 - rank * car_row_spacing,
+            f'{rank + 1:>2}. {team["Team"]} {car_race_labels[team["Team"]]}',
+            color='coral', va='center'
+        )
+    fig_car.subplots_adjust(left=0.18, right=0.98, top=0.82, wspace=0.24)
+    fig_car.savefig(
+        f'figures/{YEAR}_car_performance.png',
+        dpi=300,
+        bbox_inches='tight'
+    )
+
+    # ------------------- CAR DEVELOPMENT TRAJECTORY FIGURE -------------------
+    quali_by_round = pd.concat(qualifying_records, ignore_index=True)[
+        ['Team', 'Round', 'Quali_Pace_Pct']
+    ]
+    race_by_round = pd.concat(race_records, ignore_index=True)[
+        ['Team', 'Round', 'Race_Pace_Pct']
+    ]
+    trajectory = pd.merge(
+        quali_by_round, race_by_round, on=['Team', 'Round'], how='outer'
+    )
+    trajectory['Overall_Round_Pct'] = trajectory[
+        ['Quali_Pace_Pct', 'Race_Pace_Pct']
+    ].mean(axis=1)
+    trajectory_pivot = trajectory.pivot(
+        index='Round', columns='Team', values='Overall_Round_Pct'
+    )
+
+    fig_trajectory, ax_trajectory = plt.subplots(figsize=(14, 8))
+    plot_team_round_trajectory(ax_trajectory, trajectory_pivot)
+    ax_trajectory.set_title(
+        f'{YEAR} Car Development Trajectory\n'
+        'Team pace per round (100% = fastest car that round; quali/race averaged)'
+    )
+    ax_trajectory.set_xlabel('Round')
+    ax_trajectory.set_ylabel('Pace (% of fastest car that round)')
+    ax_trajectory.set_xlim(
+        trajectory_pivot.index.min() - 0.3, trajectory_pivot.index.max() + 0.3
+    )
+    ax_trajectory.grid(True, alpha=0.3)
+    ax_trajectory.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), title='Team')
+    fig_trajectory.tight_layout(rect=[0, 0, 0.82, 1])
+    fig_trajectory.savefig(
+        f'figures/{YEAR}_car_development_trajectory.png',
+        dpi=300,
+        bbox_inches='tight'
+    )
+
+    if not same_car_qualifying_records or not same_car_race_records:
+        print(f'No complete driver-performance data available for {YEAR}.')
+        continue
+
+    # ------------------- SAME-CAR DRIVER PERFORMANCE FIGURE -------------------
+    same_car_q_long = pd.concat(same_car_qualifying_records, ignore_index=True)
+    same_car_r_long = pd.concat(same_car_race_records, ignore_index=True)
+
+    q_shrunk = shrink_to_field_mean(
+        same_car_q_long, 'Driver', 'SameCar_Quali_Pct'
+    ).rename(columns={
+        'n': 'Quali_N', 'RawMean': 'Quali_RawMean', 'Shrunk': 'Quali_Shrunk'
+    })
+    r_shrunk = shrink_to_field_mean(
+        same_car_r_long, 'Driver', 'SameCar_Race_Pct'
+    ).rename(columns={
+        'n': 'Race_N', 'RawMean': 'Race_RawMean', 'Shrunk': 'Race_Shrunk'
+    })
+
+    same_car_driver_summary = pd.merge(q_shrunk, r_shrunk, on='Driver')
+
+    same_car_driver_summary['Quali_SameCar_Pct'] = (
+        same_car_driver_summary['Quali_Shrunk']
+        / same_car_driver_summary['Quali_Shrunk'].max() * 100
+    )
+    same_car_driver_summary['Race_SameCar_Pct'] = (
+        same_car_driver_summary['Race_Shrunk']
+        / same_car_driver_summary['Race_Shrunk'].max() * 100
+    )
+    same_car_driver_summary['Overall_SameCar_Pct'] = same_car_driver_summary[
+        ['Quali_SameCar_Pct', 'Race_SameCar_Pct']
+    ].mean(axis=1)
+    same_car_driver_summary = pd.DataFrame(sorted(
+        same_car_driver_summary.to_dict('records'),
+        key=lambda record: float(record['Overall_SameCar_Pct']),
+        reverse=True
+    ))
+    same_car_driver_summary['Year'] = YEAR
+    yearly_same_car_driver_summaries.append(same_car_driver_summary.copy())
+
+    same_car_quali_labels = dict(zip(
+        same_car_driver_summary['Driver'],
+        format_distinct_percentages_with_n(
+            same_car_driver_summary['Quali_SameCar_Pct'],
+            same_car_driver_summary['Quali_N']
+        )
+    ))
+    same_car_race_labels = dict(zip(
+        same_car_driver_summary['Driver'],
+        format_distinct_percentages_with_n(
+            same_car_driver_summary['Race_SameCar_Pct'],
+            same_car_driver_summary['Race_N']
+        )
+    ))
+
+    fig_same_car, (ax_same_car, same_car_leaderboard_ax) = plt.subplots(
+        1, 2, figsize=(19, 8), gridspec_kw={'width_ratios': [3.8, 2.6]}
+    )
+    same_car_positions = range(len(same_car_driver_summary))
+    same_car_quali_bars = ax_same_car.barh(
+        [position - bar_height / 2 for position in same_car_positions],
+        same_car_driver_summary['Quali_SameCar_Pct'], height=bar_height,
+        label='Qualifying, adjusted to same car (shrunk)', color='skyblue'
+    )
+    same_car_race_bars = ax_same_car.barh(
+        [position + bar_height / 2 for position in same_car_positions],
+        same_car_driver_summary['Race_SameCar_Pct'], height=bar_height,
+        label='Race, adjusted to same car (shrunk)', color='coral'
+    )
+    ax_same_car.set_yticks(same_car_positions)
+    ax_same_car.set_yticklabels(same_car_driver_summary['Driver'])
+    ax_same_car.invert_yaxis()
+    ax_same_car.set_xlabel(
+        'Performance as a percentage of the fastest same-car-adjusted driver\n'
+        f'(shrunk toward field mean, k={SHRINKAGE_K}; n = sessions raced)'
+    )
+    ax_same_car.set_title(
+        f'{YEAR} Driver Performance with Car Advantage Removed\n'
+        '100% = fastest driver after car-performance adjustment and shrinkage'
+    )
+
+    same_car_lowest_pct = same_car_driver_summary[
+        ['Quali_SameCar_Pct', 'Race_SameCar_Pct']
+    ].min().min()
+    same_car_axis_lower = max(0, same_car_lowest_pct - 1)
+    same_car_axis_upper = 101
+    ax_same_car.set_xlim(same_car_axis_lower, same_car_axis_upper)
+    ax_same_car.grid(True, axis='x', alpha=0.2)
+
+    label_gap = 0.25
+    for position, row in enumerate(same_car_driver_summary.itertuples()):
+        ax_same_car.text(
+            row.Quali_SameCar_Pct + label_gap,
+            position - bar_height / 2,
+            same_car_quali_labels[row.Driver],
+            va='center',
+            ha='left',
+            color='steelblue',
+            clip_on=False,
+            fontsize=8
+        )
+        ax_same_car.text(
+            row.Race_SameCar_Pct + label_gap,
+            position + bar_height / 2,
+            same_car_race_labels[row.Driver],
+            va='center',
+            ha='left',
+            color='coral',
+            clip_on=False,
+            fontsize=8
+        )
+    same_car_quali_ranking = same_car_driver_summary.sort_values(
+        'Quali_SameCar_Pct', ascending=False
+    )
+    same_car_race_ranking = same_car_driver_summary.sort_values(
+        'Race_SameCar_Pct', ascending=False
+    )
+    same_car_leaderboard_ax.axis('off')
+    same_car_leaderboard_ax.set_title(
+        'SAME-CAR DRIVER LEADERBOARD\n'
+        '100% = fastest adjusted driver (shrunk toward field mean)',
+        fontweight='bold', pad=16
+    )
+    same_car_leaderboard_ax.text(
+        0.02, 0.93, 'QUALIFYING', color='steelblue', fontweight='bold'
+    )
+    same_car_leaderboard_ax.text(
+        0.54, 0.93, 'RACE', color='coral', fontweight='bold'
+    )
+    same_car_row_spacing = 0.78 / max(len(same_car_driver_summary), 1)
+    for rank, (_, driver) in enumerate(same_car_quali_ranking.iterrows()):
+        same_car_leaderboard_ax.text(
+            0.02, 0.88 - rank * same_car_row_spacing,
+            f'{rank + 1:>2}. {driver["Driver"]} '
+            f'{same_car_quali_labels[driver["Driver"]]}',
+            color='steelblue', va='center', fontsize=8
+        )
+    for rank, (_, driver) in enumerate(same_car_race_ranking.iterrows()):
+        same_car_leaderboard_ax.text(
+            0.54, 0.88 - rank * same_car_row_spacing,
+            f'{rank + 1:>2}. {driver["Driver"]} '
+            f'{same_car_race_labels[driver["Driver"]]}',
+            color='coral', va='center', fontsize=8
+        )
+    fig_same_car.subplots_adjust(left=0.16, right=0.98, wspace=0.28)
+    fig_same_car.savefig(
+        f'figures/{YEAR}_same_car_driver_performance.png',
+        dpi=300,
+        bbox_inches='tight'
+    )
+
+# ------------------- CROSS-YEAR COMPARISON FIGURES -------------------
+if yearly_car_summaries:
+    all_car_summaries = pd.concat(yearly_car_summaries, ignore_index=True)
+    car_trends = all_car_summaries.pivot(
+        index='Year', columns='Team', values='Overall_Car_Pct'
+    )
+    fig_car_trends, ax_car_trends = plt.subplots(figsize=(14, 8))
+    for team in car_trends.columns:
+        ax_car_trends.plot(
+            car_trends.index, car_trends[team], marker='o', label=team,
+            color=get_team_color(team)
+        )
+    ax_car_trends.set_title(
+        f'Overall Car Performance Across Seasons ({year_range_label})'
+    )
+    ax_car_trends.set_xlabel('Season')
+    ax_car_trends.set_ylabel('Overall pace (% of fastest car that season)')
+    ax_car_trends.set_xticks(list(YEARS))
+    ax_car_trends.set_ylim(
+        max(0, all_car_summaries['Overall_Car_Pct'].min() - 0.25),
+        all_car_summaries['Overall_Car_Pct'].max() + 0.25
+    )
+    ax_car_trends.grid(True, alpha=0.3)
+    ax_car_trends.legend(loc='center left', bbox_to_anchor=(1.02, 0.5))
+    fig_car_trends.tight_layout(rect=[0, 0, 0.82, 1])
+    fig_car_trends.savefig(
+        f'figures/{year_range_label}_overall_car_performance.png',
+        dpi=300,
+        bbox_inches='tight'
+    )
+
+if yearly_same_car_driver_summaries:
+    all_same_car_driver_summaries = pd.concat(
+        yearly_same_car_driver_summaries, ignore_index=True
+    )
+    same_car_driver_trends = all_same_car_driver_summaries.pivot(
+        index='Year', columns='Driver', values='Overall_SameCar_Pct'
+    )
+    fig_same_car_trends, ax_same_car_trends = plt.subplots(figsize=(14, 8))
+    plot_driver_trends(ax_same_car_trends, same_car_driver_trends)
+    ax_same_car_trends.set_title(
+        f'Overall Driver Performance with Car Advantage Removed ({year_range_label})\n'
+        f'(shrunk toward field mean, k={SHRINKAGE_K})'
+    )
+    ax_same_car_trends.set_xlabel('Season')
+    ax_same_car_trends.set_ylabel(
+        'Overall same-car-adjusted performance (% of fastest driver)'
+    )
+    ax_same_car_trends.set_xticks(list(YEARS))
+    ax_same_car_trends.set_ylim(99.25, 100.05)
+    ax_same_car_trends.grid(True, alpha=0.3)
+    ax_same_car_trends.legend(
+        loc='center left', bbox_to_anchor=(1.02, 0.5), title='Drivers'
+    )
+    fig_same_car_trends.tight_layout(rect=[0, 0, 0.82, 1])
+    fig_same_car_trends.savefig(
+        f'figures/{year_range_label}_same_car_driver_performance.png',
+        dpi=300,
+        bbox_inches='tight'
+    )
+
+plt.show()
