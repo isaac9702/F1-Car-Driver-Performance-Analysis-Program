@@ -1,5 +1,6 @@
 import fastf1
 import fastf1.plotting
+import json
 import os
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -14,15 +15,8 @@ fastf1.plotting.setup_mpl(misc_mpl_mods=False)
 
 SHRINKAGE_K = 5
 
-# Approximate per-lap time cost of carrying additional fuel, used to
-# normalize race laps so early (heavy-fuel) and late (light-fuel) laps are
-# comparable. Real per-car fuel load isn't public data, so this is a
-# simplification — but it removes a real, systematic source of within-race
-# pace drift that a flat median would otherwise ignore.
 FUEL_CORRECTION_SEC_PER_LAP = 0.05
 
-# NOTE: unverified guesses for the wide-body era — confirm exact strings
-# fastf1 returns before trusting this dict.
 TEAM_NAME_ALIASES = {
     'Force India': 'Force India/Racing Point/Aston Martin',
     'Racing Point': 'Force India/Racing Point/Aston Martin',
@@ -146,6 +140,7 @@ year_range_label = f'{min(YEARS)}-{max(YEARS)}'
 bar_height = 0.35
 yearly_car_summaries = []
 yearly_same_car_driver_summaries = []
+yearly_trajectories = {}
 
 for YEAR in YEARS:
     schedule = fastf1.get_event_schedule(YEAR)
@@ -209,6 +204,10 @@ for YEAR in YEARS:
             r_laps['Team'] = r_laps['Team'].apply(normalize_team_name)
             r_laps['LapTimeSec'] = r_laps['LapTime'].dt.total_seconds()
 
+            r_laps = r_laps[
+                r_laps['PitOutTime'].isna() & r_laps['PitInTime'].isna()
+            ]
+
             total_laps_this_race = r_laps['LapNumber'].max()
             laps_remaining = total_laps_this_race - r_laps['LapNumber']
             r_laps['LapTimeSec'] = (
@@ -216,10 +215,22 @@ for YEAR in YEARS:
                 - laps_remaining * FUEL_CORRECTION_SEC_PER_LAP
             )
 
-            driver_medians = (
-                r_laps.groupby(['Team', 'Driver'])['LapTimeSec']
+            compound_field_avg = r_laps.groupby('Compound')['LapTimeSec'].mean()
+            fastest_compound_avg = compound_field_avg.min()
+            compound_offset = compound_field_avg - fastest_compound_avg
+            r_laps['LapTimeSec'] = (
+                r_laps['LapTimeSec'] - r_laps['Compound'].map(compound_offset)
+            )
+
+            stint_medians = (
+                r_laps.groupby(['Team', 'Driver', 'Stint'])['LapTimeSec']
                 .median().reset_index()
             )
+            driver_medians = (
+                stint_medians.groupby(['Team', 'Driver'])['LapTimeSec']
+                .mean().reset_index()
+            )
+
             r_team_medians = (
                 driver_medians.groupby('Team')['LapTimeSec'].mean().reset_index()
             )
@@ -358,6 +369,7 @@ for YEAR in YEARS:
     trajectory_pivot = trajectory.pivot(
         index='Round', columns='Team', values='Overall_Round_Pct'
     )
+    yearly_trajectories[YEAR] = trajectory_pivot
 
     fig_trajectory, ax_trajectory = plt.subplots(figsize=(14, 8))
     plot_team_round_trajectory(ax_trajectory, trajectory_pivot)
@@ -579,7 +591,7 @@ if yearly_same_car_driver_summaries:
         'Overall same-car-adjusted performance (% of fastest driver)'
     )
     ax_same_car_trends.set_xticks(list(YEARS))
-    ax_same_car_trends.set_ylim(99.25, 100.05)
+    ax_same_car_trends.set_ylim(99.4, 100.1)
     ax_same_car_trends.grid(True, alpha=0.3)
     ax_same_car_trends.legend(
         loc='center left', bbox_to_anchor=(1.02, 0.5), title='Drivers'
@@ -590,5 +602,83 @@ if yearly_same_car_driver_summaries:
         dpi=300,
         bbox_inches='tight'
     )
+
+# ------------------- DASHBOARD DATA EXPORT -------------------
+os.makedirs('dashboard', exist_ok=True)
+
+
+def round_or_none(value):
+    return None if pd.isna(value) else round(float(value), 3)
+
+
+car_performance_export = {}
+for df in yearly_car_summaries:
+    year_value = int(df['Year'].iloc[0])
+    car_performance_export[str(year_value)] = [
+        {
+            'team': row['Team'],
+            'qualiPct': round_or_none(row['Quali_Pace_Pct']),
+            'racePct': round_or_none(row['Race_Pace_Pct']),
+            'overallPct': round_or_none(row['Overall_Car_Pct']),
+        }
+        for _, row in df.iterrows()
+    ]
+
+driver_performance_export = {}
+for df in yearly_same_car_driver_summaries:
+    year_value = int(df['Year'].iloc[0])
+    driver_performance_export[str(year_value)] = [
+        {
+            'driver': row['Driver'],
+            'qualiPct': round_or_none(row['Quali_SameCar_Pct']),
+            'racePct': round_or_none(row['Race_SameCar_Pct']),
+            'overallPct': round_or_none(row['Overall_SameCar_Pct']),
+            'qualiN': int(row['Quali_N']),
+            'raceN': int(row['Race_N']),
+        }
+        for _, row in df.iterrows()
+    ]
+
+trajectory_export = {}
+for year_value, traj_pivot in yearly_trajectories.items():
+    teams_data = {
+        team: [round_or_none(v) for v in traj_pivot[team]]
+        for team in traj_pivot.columns
+    }
+    trajectory_export[str(year_value)] = {
+        'rounds': [int(r) for r in traj_pivot.index],
+        'teams': teams_data,
+    }
+
+car_trends_export = {}
+if yearly_car_summaries:
+    for team in car_trends.columns:
+        car_trends_export[team] = {
+            str(int(y)): round_or_none(car_trends[team].get(y))
+            for y in car_trends.index
+        }
+
+driver_trends_export = {}
+if yearly_same_car_driver_summaries:
+    for driver in same_car_driver_trends.columns:
+        driver_trends_export[driver] = {
+            str(int(y)): round_or_none(same_car_driver_trends[driver].get(y))
+            for y in same_car_driver_trends.index
+        }
+
+dashboard_data = {
+    'years': list(YEARS),
+    'carPerformance': car_performance_export,
+    'driverPerformance': driver_performance_export,
+    'trajectory': trajectory_export,
+    'carTrends': car_trends_export,
+    'driverTrends': driver_trends_export,
+    'teamColors': TEAM_COLORS,
+}
+
+with open('dashboard/wide_body_data.js', 'w') as export_file:
+    export_file.write('const WIDE_BODY_DATA = ')
+    json.dump(dashboard_data, export_file, indent=2)
+    export_file.write(';\n')
 
 plt.show()

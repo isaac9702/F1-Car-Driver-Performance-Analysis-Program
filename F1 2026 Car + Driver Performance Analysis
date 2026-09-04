@@ -1,5 +1,6 @@
 import fastf1
 import fastf1.plotting
+import json
 import os
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -16,11 +17,6 @@ YEAR = 2026
 
 SHRINKAGE_K = 5
 
-# Approximate per-lap time cost of carrying additional fuel, used to
-# normalize race laps so early (heavy-fuel) and late (light-fuel) laps are
-# comparable. Real per-car fuel load isn't public data, so this is a
-# simplification — but it removes a real, systematic source of within-race
-# pace drift that a flat median would otherwise ignore.
 FUEL_CORRECTION_SEC_PER_LAP = 0.05
 
 TEAM_NAME_ALIASES = {}
@@ -174,6 +170,10 @@ for _, event in races.iterrows():
         r_laps['Team'] = r_laps['Team'].apply(normalize_team_name)
         r_laps['LapTimeSec'] = r_laps['LapTime'].dt.total_seconds()
 
+        r_laps = r_laps[
+            r_laps['PitOutTime'].isna() & r_laps['PitInTime'].isna()
+        ]
+
         total_laps_this_race = r_laps['LapNumber'].max()
         laps_remaining = total_laps_this_race - r_laps['LapNumber']
         r_laps['LapTimeSec'] = (
@@ -181,10 +181,22 @@ for _, event in races.iterrows():
             - laps_remaining * FUEL_CORRECTION_SEC_PER_LAP
         )
 
-        driver_medians = (
-            r_laps.groupby(['Team', 'Driver'])['LapTimeSec']
+        compound_field_avg = r_laps.groupby('Compound')['LapTimeSec'].mean()
+        fastest_compound_avg = compound_field_avg.min()
+        compound_offset = compound_field_avg - fastest_compound_avg
+        r_laps['LapTimeSec'] = (
+            r_laps['LapTimeSec'] - r_laps['Compound'].map(compound_offset)
+        )
+
+        stint_medians = (
+            r_laps.groupby(['Team', 'Driver', 'Stint'])['LapTimeSec']
             .median().reset_index()
         )
+        driver_medians = (
+            stint_medians.groupby(['Team', 'Driver'])['LapTimeSec']
+            .mean().reset_index()
+        )
+
         r_team_medians = (
             driver_medians.groupby('Team')['LapTimeSec'].mean().reset_index()
         )
@@ -498,5 +510,56 @@ for entry in included_quali_events:
 print(f'\n{YEAR} Race rounds included ({len(included_race_events)}):')
 for entry in included_race_events:
     print(f'  {entry}')
+
+# ------------------- DASHBOARD DATA EXPORT -------------------
+os.makedirs('dashboard', exist_ok=True)
+
+
+def round_or_none(value):
+    return None if pd.isna(value) else round(float(value), 3)
+
+
+car_performance_export = [
+    {
+        'team': row['Team'],
+        'qualiPct': round_or_none(row['Quali_Pace_Pct']),
+        'racePct': round_or_none(row['Race_Pace_Pct']),
+        'overallPct': round_or_none(row['Overall_Car_Pct']),
+    }
+    for _, row in summary.iterrows()
+]
+
+driver_performance_export = [
+    {
+        'driver': row['Driver'],
+        'qualiPct': round_or_none(row['Quali_SameCar_Pct']),
+        'racePct': round_or_none(row['Race_SameCar_Pct']),
+        'overallPct': round_or_none(row['Overall_SameCar_Pct']),
+        'qualiN': int(row['Quali_N']),
+        'raceN': int(row['Race_N']),
+    }
+    for _, row in same_car_driver_summary.iterrows()
+]
+
+trajectory_export = {
+    'rounds': [int(r) for r in trajectory_pivot.index],
+    'teams': {
+        team: [round_or_none(v) for v in trajectory_pivot[team]]
+        for team in trajectory_pivot.columns
+    },
+}
+
+dashboard_data = {
+    'year': YEAR,
+    'carPerformance': car_performance_export,
+    'driverPerformance': driver_performance_export,
+    'trajectory': trajectory_export,
+    'teamColors': TEAM_COLORS,
+}
+
+with open('dashboard/data_2026.js', 'w') as export_file:
+    export_file.write('const DATA_2026 = ')
+    json.dump(dashboard_data, export_file, indent=2)
+    export_file.write(';\n')
 
 plt.show()
